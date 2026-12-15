@@ -11,6 +11,12 @@ which is included as part of this source code package.
 */
 
 #include "IMU_Processing.h"
+#include <rcpputils/asserts.hpp>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+const bool time_list(PointType &x, PointType &y) { return (x.curvature < y.curvature); }
 
 ImuProcess::ImuProcess() : Eye3d(M3D::Identity()),
                            Zero3d(0, 0, 0), b_first_frame(true), imu_need_init(true)
@@ -27,22 +33,38 @@ ImuProcess::ImuProcess() : Eye3d(M3D::Identity()),
   acc_s_last = Zero3d;
   Lid_offset_to_IMU = Zero3d;
   Lid_rot_to_IMU = Eye3d;
-  last_imu.reset(new sensor_msgs::Imu());
+  last_imu.reset(new sensor_msgs::msg::Imu());
   cur_pcl_un_.reset(new PointCloudXYZI());
 }
 
 ImuProcess::~ImuProcess() {}
 
+void ImuProcess::set_startup_logging(bool enabled) { log_startup_status = enabled; }
+
+void ImuProcess::configure_undistort_diagnostics(bool enabled,
+                                                 int log_interval_ms,
+                                                 double trigger_rotation_deg,
+                                                 double trigger_point_offset_m)
+{
+  undistort_diagnostics_enabled = enabled;
+  undistort_diagnostics_log_interval_ms = std::max(0, log_interval_ms);
+  undistort_trigger_rotation_deg = std::max(0.0, trigger_rotation_deg);
+  undistort_trigger_point_offset_m = std::max(0.0, trigger_point_offset_m);
+}
+
 void ImuProcess::Reset()
 {
-  ROS_WARN("Reset ImuProcess");
+  if (log_startup_status)
+  {
+    RCLCPP_WARN(rclcpp::get_logger(""), "Reset ImuProcess");
+  }
   mean_acc = V3D(0, 0, -1.0);
   mean_gyr = V3D(0, 0, 0);
   angvel_last = Zero3d;
   imu_need_init = true;
   init_iter_num = 1;
   IMUpose.clear();
-  last_imu.reset(new sensor_msgs::Imu());
+  last_imu.reset(new sensor_msgs::msg::Imu());
   cur_pcl_un_.reset(new PointCloudXYZI());
 }
 
@@ -105,7 +127,10 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, StatesGroup &state_inout, in
 {
   /** 1. initializing the gravity, gyro bias, acc and gyro covariance
    ** 2. normalize the acceleration measurenments to unit gravity **/
-  ROS_INFO("IMU Initializing: %.1f %%", double(N) / MAX_INI_COUNT * 100);
+  if (log_startup_status)
+  {
+    RCLCPP_INFO(rclcpp::get_logger(""), "IMU Initializing: %.1f %%", double(N) / MAX_INI_COUNT * 100);
+  }
   V3D cur_acc, cur_gyr;
 
   if (b_first_frame)
@@ -238,13 +263,16 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
 {
   double t0 = omp_get_wtime();
   pcl_out.clear();
+  const M3D state_rot_before_undistort = state_inout.rot_end;
+  const V3D state_pos_before_undistort = state_inout.pos_end;
+  const V3D state_vel_before_undistort = state_inout.vel_end;
   /*** add the imu of the last frame-tail to the of current frame-head ***/
   MeasureGroup &meas = lidar_meas.measures.back();
   // cout<<"meas.imu.size: "<<meas.imu.size()<<endl;
   auto v_imu = meas.imu;
   v_imu.push_front(last_imu);
-  const double &imu_beg_time = v_imu.front()->header.stamp.toSec();
-  const double &imu_end_time = v_imu.back()->header.stamp.toSec();
+  const double &imu_beg_time = stamp2Sec(v_imu.front()->header.stamp);
+  const double &imu_end_time = stamp2Sec(v_imu.back()->header.stamp);
   const double prop_beg_time = last_prop_end_time;
   // printf("[ IMU ] undistort input size: %zu \n", lidar_meas.pcl_proc_cur->points.size());
   // printf("[ IMU ] IMU data sequence size: %zu \n", meas.imu.size());
@@ -281,6 +309,18 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
     IMUpose.push_back(set_pose6d(0.0, acc_s_last, angvel_last, state_inout.vel_end, state_inout.pos_end, state_inout.rot_end));
   }
 
+  double point_time_min_sec = 0.0;
+  double point_time_max_sec = 0.0;
+  if (!pcl_wait_proc.points.empty())
+  {
+    auto point_time_minmax = std::minmax_element(
+        pcl_wait_proc.points.begin(),
+        pcl_wait_proc.points.end(),
+        [](const PointType &lhs, const PointType &rhs) { return lhs.curvature < rhs.curvature; });
+    point_time_min_sec = point_time_minmax.first->curvature / 1000.0;
+    point_time_max_sec = point_time_minmax.second->curvature / 1000.0;
+  }
+
   // printf("[ IMU ] pcl_wait_proc size: %zu \n", pcl_wait_proc.points.size());
 
   // sort(pcl_out.points.begin(), pcl_out.points.end(), time_list);
@@ -305,7 +345,7 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
   double tau;
   if (!imu_time_init)
   {
-    // imu_time = v_imu.front()->header.stamp.toSec() - first_lidar_time;
+    // imu_time = stamp2Sec(v_imu.front()->header.stamp) - first_lidar_time;
     // tau = 1.0 / (0.25 * sin(2 * CV_PI * 0.5 * imu_time) + 0.75);
     tau = 1.0;
     imu_time_init = true;
@@ -313,11 +353,10 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
   else
   {
     tau = state_inout.inv_expo_time;
-    // ROS_ERROR("tau: %.6f !!!!!!", tau);
+    // RCLCPP_ERROR_STREAM(rclcpp::get_logger(""),"tau: %.6f !!!!!!", tau);
   }
   // state_inout.cov(6, 6) = 0.01;
-
-  // ROS_ERROR("lidar_meas.lio_vio_flg");
+  // RCLCPP_ERROR_STREAM(rclcpp::get_logger(""),"lidar_meas.lio_vio_flg");
   // cout<<"lidar_meas.lio_vio_flg: "<<lidar_meas.lio_vio_flg<<endl;
   switch (lidar_meas.lio_vio_flg)
   {
@@ -329,7 +368,7 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
       auto head = v_imu[i];
       auto tail = v_imu[i + 1];
 
-      if (tail->header.stamp.toSec() < prop_beg_time) continue;
+      if (stamp2Sec(tail->header.stamp) < prop_beg_time) continue;
 
       angvel_avr << 0.5 * (head->angular_velocity.x + tail->angular_velocity.x), 0.5 * (head->angular_velocity.y + tail->angular_velocity.y),
           0.5 * (head->angular_velocity.z + tail->angular_velocity.z);
@@ -344,30 +383,30 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
       // cout<<"acc_avr: "<<acc_avr.transpose()<<endl;
 
       // #ifdef DEBUG_PRINT
-      fout_imu << setw(10) << head->header.stamp.toSec() - first_lidar_time << " " << angvel_avr.transpose() << " " << acc_avr.transpose() << endl;
+      fout_imu << setw(10) << stamp2Sec(head->header.stamp) - first_lidar_time << " " << angvel_avr.transpose() << " " << acc_avr.transpose() << endl;
       // #endif
 
-      // imu_time = head->header.stamp.toSec() - first_lidar_time;
+      // imu_time = stamp2Sec(head->header.stamp) - first_lidar_time;
 
       angvel_avr -= state_inout.bias_g;
       acc_avr = acc_avr * G_m_s2 / mean_acc.norm() - state_inout.bias_a;
 
-      if (head->header.stamp.toSec() < prop_beg_time)
+      if (stamp2Sec(head->header.stamp) < prop_beg_time)
       {
         // printf("00 \n");
-        dt = tail->header.stamp.toSec() - last_prop_end_time;
-        offs_t = tail->header.stamp.toSec() - prop_beg_time;
+        dt = stamp2Sec(tail->header.stamp) - last_prop_end_time;
+        offs_t = stamp2Sec(tail->header.stamp) - prop_beg_time;
       }
       else if (i != v_imu.size() - 2)
       {
         // printf("11 \n");
-        dt = tail->header.stamp.toSec() - head->header.stamp.toSec();
-        offs_t = tail->header.stamp.toSec() - prop_beg_time;
+        dt = stamp2Sec(tail->header.stamp) - stamp2Sec(head->header.stamp);
+        offs_t = stamp2Sec(tail->header.stamp) - prop_beg_time;
       }
       else
       {
         // printf("22 \n");
-        dt = prop_end_time - head->header.stamp.toSec();
+        dt = prop_end_time - stamp2Sec(head->header.stamp);
         offs_t = prop_end_time - prop_beg_time;
       }
 
@@ -424,8 +463,8 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
       angvel_last = angvel_avr;
       acc_s_last = acc_imu;
 
-      // cout<<setw(20)<<"offset_t: "<<offs_t<<"tail->header.stamp.toSec():
-      // "<<tail->header.stamp.toSec()<<endl; printf("[ LIO Propagation ]
+      // cout<<setw(20)<<"offset_t: "<<offs_t<<"stamp2Sec(tail->header.stamp):
+      // "<<stamp2Sec(tail->header.stamp)<<endl; printf("[ LIO Propagation ]
       // offs_t: %lf \n", offs_t);
       IMUpose.push_back(set_pose6d(offs_t, acc_imu, angvel_avr, vel_imu, pos_imu, R_imu));
     }
@@ -496,6 +535,8 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
     auto it_pcl = pcl_wait_proc.points.end() - 1;
     M3D extR_Ri(Lid_rot_to_IMU.transpose() * state_inout.rot_end.transpose());
     V3D exrR_extT(Lid_rot_to_IMU.transpose() * Lid_offset_to_IMU);
+    double max_point_offset_m = 0.0;
+    double max_point_dt_sec = 0.0;
     for (auto it_kp = IMUpose.end() - 1; it_kp != IMUpose.begin(); it_kp--)
     {
       auto head = it_kp - 1;
@@ -524,6 +565,8 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
         // (state_inout.rot_end.transpose() * (R_i * (Lid_rot_to_IMU * P_i +
         // Lid_offset_to_IMU) + T_ei) - Lid_offset_to_IMU);
         V3D P_compensate = (extR_Ri * (R_i * (Lid_rot_to_IMU * P_i + Lid_offset_to_IMU) + T_ei) - exrR_extT);
+        max_point_offset_m = std::max(max_point_offset_m, (P_compensate - P_i).norm());
+        max_point_dt_sec = std::max(max_point_dt_sec, dt);
 
         /// save Undistorted points and their rotation
         it_pcl->x = P_compensate(0);
@@ -536,6 +579,39 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
     pcl_out = pcl_wait_proc;
     pcl_wait_proc.clear();
     IMUpose.clear();
+
+    if (undistort_diagnostics_enabled)
+    {
+      M3D delta_rot = state_rot_before_undistort.transpose() * state_inout.rot_end;
+      const double rotation_delta_deg =
+          Log(delta_rot).norm() * 180.0 / M_PI;
+      const double position_delta_m = (state_inout.pos_end - state_pos_before_undistort).norm();
+      const double velocity_delta_mps = (state_inout.vel_end - state_vel_before_undistort).norm();
+      const bool trigger = rotation_delta_deg >= undistort_trigger_rotation_deg ||
+                           max_point_offset_m >= undistort_trigger_point_offset_m;
+      const auto now = std::chrono::steady_clock::now();
+      const bool interval_elapsed =
+          !undistort_diag_log_initialized ||
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - last_undistort_diag_log_time).count() >=
+              undistort_diagnostics_log_interval_ms;
+      if (trigger && interval_elapsed)
+      {
+        undistort_diag_log_initialized = true;
+        last_undistort_diag_log_time = now;
+        RCLCPP_WARN(rclcpp::get_logger("imu_processing"),
+                    "[UndistortDiag] imu_span=%.6f s, prop_span=%.6f s, point_span=%.6f s, points=%zu, "
+                    "rot_delta=%.3f deg, pos_delta=%.4f m, vel_delta=%.4f m/s, max_point_offset=%.4f m, max_point_dt=%.6f s",
+                    imu_end_time - imu_beg_time,
+                    prop_end_time - prop_beg_time,
+                    point_time_max_sec - point_time_min_sec,
+                    pcl_out.points.size(),
+                    rotation_delta_deg,
+                    position_delta_m,
+                    velocity_delta_mps,
+                    max_point_offset_m,
+                    max_point_dt_sec);
+      }
+    }
   }
   // printf("[ IMU ] time forward: %lf, backward: %lf.\n", t1 - t0, omp_get_wtime() - t1);
 }
@@ -544,7 +620,7 @@ void ImuProcess::Process2(LidarMeasureGroup &lidar_meas, StatesGroup &stat, Poin
 {
   double t1, t2, t3;
   t1 = omp_get_wtime();
-  ROS_ASSERT(lidar_meas.lidar != nullptr);
+  rcpputils::assert_true(lidar_meas.lidar != nullptr);
   if (!imu_en)
   {
     Forward_without_imu(lidar_meas, stat, *cur_pcl_un_);
@@ -570,13 +646,16 @@ void ImuProcess::Process2(LidarMeasureGroup &lidar_meas, StatesGroup &stat, Poin
     {
       // cov_acc *= pow(G_m_s2 / mean_acc.norm(), 2);
       imu_need_init = false;
-      ROS_INFO("IMU Initials: Gravity: %.4f %.4f %.4f %.4f; acc covarience: "
-               "%.8f %.8f %.8f; gry covarience: %.8f %.8f %.8f \n",
-               stat.gravity[0], stat.gravity[1], stat.gravity[2], mean_acc.norm(), cov_acc[0], cov_acc[1], cov_acc[2], cov_gyr[0], cov_gyr[1],
-               cov_gyr[2]);
-      ROS_INFO("IMU Initials: ba covarience: %.8f %.8f %.8f; bg covarience: "
-               "%.8f %.8f %.8f",
-               cov_bias_acc[0], cov_bias_acc[1], cov_bias_acc[2], cov_bias_gyr[0], cov_bias_gyr[1], cov_bias_gyr[2]);
+      if (log_startup_status)
+      {
+        RCLCPP_INFO(rclcpp::get_logger(""), "IMU Initials: Gravity: %.4f %.4f %.4f %.4f; acc covarience: "
+                 "%.8f %.8f %.8f; gry covarience: %.8f %.8f %.8f \n",
+                 stat.gravity[0], stat.gravity[1], stat.gravity[2], mean_acc.norm(), cov_acc[0], cov_acc[1], cov_acc[2], cov_gyr[0], cov_gyr[1],
+                 cov_gyr[2]);
+        RCLCPP_INFO(rclcpp::get_logger(""), "IMU Initials: ba covarience: %.8f %.8f %.8f; bg covarience: "
+                 "%.8f %.8f %.8f",
+                 cov_bias_acc[0], cov_bias_acc[1], cov_bias_acc[2], cov_bias_gyr[0], cov_bias_gyr[1], cov_bias_gyr[2]);
+      }
       fout_imu.open(DEBUG_FILE_DIR("imu.txt"), ios::out);
     }
 

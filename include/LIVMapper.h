@@ -16,20 +16,32 @@ which is included as part of this source code package.
 #include "IMU_Processing.h"
 #include "vio.h"
 #include "preprocess.h"
+#include "fast_livo/data_contract/timestamps.h"
+#include "fast_livo/diagnostics/runtime_state_diagnostics.h"
+#include "fast_livo/runtime/runtime_state_machine.h"
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#if __has_include(<cv_bridge/cv_bridge.hpp>)
+#include <cv_bridge/cv_bridge.hpp>
+#else
 #include <cv_bridge/cv_bridge.h>
-#include <image_transport/image_transport.h>
-#include <nav_msgs/Path.h>
+#endif
+#include <image_transport/image_transport.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <tf2_ros/transform_broadcaster.h>
+#include <geometry_msgs/msg/transform_stamped.hpp>
+#include <nav_msgs/msg/path.hpp>
 #include <vikit/camera_loader.h>
+#include <atomic>
 
 class LIVMapper
 {
 public:
-  LIVMapper(ros::NodeHandle &nh);
+  LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name);
   ~LIVMapper();
-  void initializeSubscribersAndPublishers(ros::NodeHandle &nh, image_transport::ImageTransport &it);
-  void initializeComponents();
+  void initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &nh, image_transport::ImageTransport &it_);
+  void initializeComponents(rclcpp::Node::SharedPtr &node);
   void initializeFiles();
-  void run();
+  void run(rclcpp::Node::SharedPtr &node);
   void gravityAlignment();
   void handleFirstFrame();
   void stateEstimationAndMapping();
@@ -40,27 +52,50 @@ public:
   
   bool sync_packages(LidarMeasureGroup &meas);
   void prop_imu_once(StatesGroup &imu_prop_state, const double dt, V3D acc_avr, V3D angvel_avr);
-  void imu_prop_callback(const ros::TimerEvent &e);
+  void imu_prop_callback();
   void transformLidar(const Eigen::Matrix3d rot, const Eigen::Vector3d t, const PointCloudXYZI::Ptr &input_cloud, PointCloudXYZI::Ptr &trans_cloud);
   void pointBodyToWorld(const PointType &pi, PointType &po);
   void RGBpointBodyLidarToIMU(PointType const *const pi, PointType *const po);
   void RGBpointBodyToWorld(PointType const *const pi, PointType *const po);
-  void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg);
-  void livox_pcl_cbk(const livox_ros_driver::CustomMsg::ConstPtr &msg_in);
-  void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in);
-  void img_cbk(const sensor_msgs::ImageConstPtr &msg_in);
-  void publish_img_rgb(const image_transport::Publisher &pubImage, VIOManagerPtr vio_manager);
-  void publish_frame_world(const ros::Publisher &pubLaserCloudFullRes, VIOManagerPtr vio_manager);
-  void publish_visual_sub_map(const ros::Publisher &pubSubVisualMap);
-  void publish_effect_world(const ros::Publisher &pubLaserCloudEffect, const std::vector<PointToPlane> &ptpl_list);
-  void publish_odometry(const ros::Publisher &pubOdomAftMapped);
-  void publish_mavros(const ros::Publisher &mavros_pose_publisher);
-  void publish_path(const ros::Publisher pubPath);
-  void readParameters(ros::NodeHandle &nh);
+  void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg);
+  void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr &msg_in);
+  void mid360_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg);
+  void imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in);
+  void img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in);
+  void validatePointCloud2Contract(const sensor_msgs::msg::PointCloud2 &msg,
+                                   const fast_livo::sensor_bridge::PointTimeAssessment *point_time_assessment = nullptr);
+  void validateImuContract(const sensor_msgs::msg::Imu &msg);
+  void updateRuntimeState(bool measurement_available);
+  void publishRuntimeDiagnostics();
+  void publishRuntimeStateSummary();
+  void beginShutdown();
+  void closeOutputFiles();
+  bool canUseRos() const;
+  void publish_img_rgb(const image_transport::Publisher &pubImage, VIOManagerPtr vio_manager, const rclcpp::Time &stamp);
+  void publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubLaserCloudFullRes,
+                           VIOManagerPtr vio_manager,
+                           const rclcpp::Time &stamp,
+                           double update_time_sec);
+  void publish_visual_sub_map(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubSubVisualMap,
+                              const rclcpp::Time &stamp);
+  void publish_effect_world(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubLaserCloudEffect,
+                            const std::vector<PointToPlane> &ptpl_list,
+                            const rclcpp::Time &stamp);
+  void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr &pmavros_pose_publisherubOdomAftMapped,
+                        const rclcpp::Time &stamp);
+  void publish_mavros(const rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr &mavros_pose_publisher,
+                      const rclcpp::Time &stamp);
+  void publish_path(const rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr &pubPath,
+                    const rclcpp::Time &stamp);
+  void readParameters(rclcpp::Node::SharedPtr &node);
+  void updateCameraExtrinsicSourceFromConfig();
+  bool tryLoadCameraExtrinsicFromTf();
+  void lockCameraExtrinsicAtStartup();
+  void logExtrinsicStartupSummary();
   template <typename T> void set_posestamp(T &out);
   template <typename T> void pointBodyToWorld(const Eigen::Matrix<T, 3, 1> &pi, Eigen::Matrix<T, 3, 1> &po);
   template <typename T> Eigen::Matrix<T, 3, 1> pointBodyToWorld(const Eigen::Matrix<T, 3, 1> &pi);
-  cv::Mat getImageFromMsg(const sensor_msgs::ImageConstPtr &img_msg);
+  cv::Mat getImageFromMsg(const sensor_msgs::msg::Image::ConstSharedPtr &img_msg);
 
   std::mutex mtx_buffer, mtx_buffer_imu_prop;
   std::condition_variable sig_buffer;
@@ -76,7 +111,7 @@ public:
   int feats_down_size = 0, max_iterations = 0;
 
   double res_mean_last = 0.05;
-  double gyr_cov = 0, acc_cov = 0, inv_expo_cov = 0;
+  double gyr_cov = 0, acc_cov = 0, b_gyr_cov = 0.0001, b_acc_cov = 0.0001, inv_expo_cov = 0;
   double blind_rgb_points = 0.0;
   double last_timestamp_lidar = -1.0, last_timestamp_imu = -1.0, last_timestamp_img = -1.0;
   double filter_size_surf_min = 0;
@@ -91,15 +126,16 @@ public:
   StatesGroup imu_propagate, latest_ekf_state;
 
   bool new_imu = false, state_update_flg = false, imu_prop_enable = true, ekf_finish_once = false;
-  deque<sensor_msgs::Imu> prop_imu_buffer;
-  sensor_msgs::Imu newest_imu;
+  deque<sensor_msgs::msg::Imu> prop_imu_buffer;
+  sensor_msgs::msg::Imu newest_imu;
   double latest_ekf_time;
-  nav_msgs::Odometry imu_prop_odom;
-  ros::Publisher pubImuPropOdom;
+  nav_msgs::msg::Odometry imu_prop_odom;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubImuPropOdom;
   double imu_time_offset = 0.0;
   double lidar_time_offset = 0.0;
 
   bool gravity_align_en = false, gravity_align_finished = false;
+  bool pointcloud2_layout_logged = false;
 
   bool sync_jump_flag = false;
 
@@ -114,13 +150,15 @@ public:
   int lidar_en = 1;
   bool is_first_frame = false;
   int grid_size, patch_size, grid_n_width, grid_n_height, patch_pyrimid_level;
-  double outlier_threshold;
+  int outlier_threshold;
   double plot_time;
   int frame_cnt;
   double img_time_offset = 0.0;
+  double image_sync_slack = 0.0;
+  double startup_image_sync_slack = 0.0;
   deque<PointCloudXYZI::Ptr> lid_raw_data_buffer;
   deque<double> lid_header_time_buffer;
-  deque<sensor_msgs::Imu::ConstPtr> imu_buffer;
+  deque<sensor_msgs::msg::Imu::ConstSharedPtr> imu_buffer;
   deque<cv::Mat> img_buffer;
   deque<double> img_time_buffer;
   vector<pointWithVar> _pv_list;
@@ -128,7 +166,69 @@ public:
   vector<double> extrinR;
   vector<double> cameraextrinT;
   vector<double> cameraextrinR;
-  double IMG_POINT_COV;
+  bool use_tf_camera_extrinsic = true;
+  bool camera_extrinsic_locked = false;
+  bool camera_extrinsic_loaded_from_tf = false;
+  bool camera_extrinsic_applied_to_vio = false;
+  std::string camera_tf_parent_frame = "mrdvs_tof";
+  std::string camera_tf_child_frame = "mrdvs_rgb";
+  std::string camera_extrinsic_source = "fixed_yaml_tf_disabled";
+  double camera_tf_timeout_sec = 0.5;
+  int sensor_qos_depth = 100;
+  std::size_t lidar_buffer_max_size = 120;
+  std::size_t imu_buffer_max_size = 4000;
+  std::size_t img_buffer_max_size = 120;
+  std::size_t imu_prop_buffer_max_size = 4000;
+  std::size_t path_max_poses = 2000;
+  bool log_sensor_timestamps = false;
+  bool log_timing_tables = false;
+  int timing_table_log_interval = 50;
+  bool log_feature_stats = false;
+  int feature_stats_log_interval = 20;
+  bool log_startup_status = false;
+  bool log_undistort_diagnostics = true;
+  int undistort_diagnostic_log_interval_ms = 1000;
+  double undistort_trigger_rotation_deg = 5.0;
+  double undistort_trigger_point_offset_m = 0.2;
+  bool input_validation_enabled = true;
+  bool input_validation_log_valid_samples = false;
+  int input_validation_lidar_sample_stride = 10;
+  int input_validation_log_interval_ms = 5000;
+  double input_validation_imu_gap_threshold_ms = 50.0;
+  double pointcloud2_frame_duration_sec = 0.0;
+  double imu_timestamp_jump_recovery_sec = 0.2;
+  int imu_timestamp_recovery_warning_interval_ms = 2000;
+  double sync_warning_grace_sec = 6.0;
+  int sync_warning_interval_ms = 2000;
+  std::size_t sync_wait_imu_count = 0;
+  std::size_t sync_wait_img_count = 0;
+  std::size_t sync_drop_stale_img_count = 0;
+  std::size_t sync_dequeue_success_count = 0;
+  std::size_t input_validation_lidar_frame_counter = 0;
+  bool input_validation_lidar_initialized = false;
+  bool input_validation_imu_initialized = false;
+  int64_t input_validation_last_imu_stamp_ns = 0;
+  fast_livo::data_contract::TimestampUnit pointcloud2_contract_timestamp_unit = fast_livo::data_contract::TimestampUnit::kUnknown;
+  bool runtime_state_machine_enabled = true;
+  bool runtime_state_log_transitions = true;
+  bool runtime_diagnostics_enabled = true;
+  std::string runtime_diagnostics_topic = "/fast_livo/diagnostics/runtime_state";
+  bool runtime_state_summary_enabled = true;
+  std::string runtime_state_summary_topic = "/fast_livo/runtime_state_summary";
+  bool runtime_control_suppress_cloud_on_unstable_state = true;
+  bool runtime_control_suppress_path_on_unstable_state = true;
+  bool runtime_control_suppress_pose_on_lost = true;
+  int runtime_state_lost_after_degraded_frames = 12;
+  int runtime_state_lost_after_frozen_frames = 20;
+  int runtime_state_recover_after_tracking_frames = 3;
+  int runtime_state_recovery_hold_map_frames = 5;
+  bool runtime_input_lidar_contract_valid = true;
+  bool runtime_input_lidar_contract_monotonic = true;
+  bool runtime_input_imu_contract_valid = true;
+  bool runtime_input_imu_contract_monotonic = true;
+  bool runtime_input_imu_large_gap = false;
+  fast_livo::runtime::RuntimeStateMachine runtime_state_machine;
+  int IMG_POINT_COV;
 
   PointCloudXYZI::Ptr visual_sub_map;
   PointCloudXYZI::Ptr feats_undistort;
@@ -149,34 +249,39 @@ public:
   StatesGroup _state;
   StatesGroup  state_propagat;
 
-  nav_msgs::Path path;
-  nav_msgs::Odometry odomAftMapped;
-  geometry_msgs::Quaternion geoQuat;
-  geometry_msgs::PoseStamped msg_body_pose;
+  nav_msgs::msg::Path path;
+  nav_msgs::msg::Odometry odomAftMapped;
+  geometry_msgs::msg::Quaternion geoQuat;
+  geometry_msgs::msg::PoseStamped msg_body_pose;
 
   PreprocessPtr p_pre;
   ImuProcessPtr p_imu;
   VoxelMapManagerPtr voxelmap_manager;
   VIOManagerPtr vio_manager;
 
-  ros::Publisher plane_pub;
-  ros::Publisher voxel_pub;
-  ros::Subscriber sub_pcl;
-  ros::Subscriber sub_imu;
-  ros::Subscriber sub_img;
-  ros::Publisher pubLaserCloudFullRes;
-  ros::Publisher pubNormal;
-  ros::Publisher pubSubVisualMap;
-  ros::Publisher pubLaserCloudEffect;
-  ros::Publisher pubLaserCloudMap;
-  ros::Publisher pubOdomAftMapped;
-  ros::Publisher pubPath;
-  ros::Publisher pubLaserCloudDyn;
-  ros::Publisher pubLaserCloudDynRmed;
-  ros::Publisher pubLaserCloudDynDbg;
+  rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr plane_pub;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr voxel_pub;
+  std::shared_ptr<rclcpp::SubscriptionBase> sub_pcl;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu;
+  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_img;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFullRes;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pubNormal;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubSubVisualMap;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudEffect;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudMap;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped;
+  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudDyn;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudDynRmed;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudDynDbg;
   image_transport::Publisher pubImage;
-  ros::Publisher mavros_pose_publisher;
-  ros::Timer imu_prop_timer;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr mavros_pose_publisher;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pubRuntimeDiagnostics;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pubRuntimeStateSummary;
+  rclcpp::TimerBase::SharedPtr imu_prop_timer;
+  std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster;
+  rclcpp::Node::SharedPtr node;
+  std::atomic<bool> shutdown_requested_{false};
 
   int frame_num = 0;
   double aver_time_consu = 0;

@@ -11,7 +11,7 @@ which is included as part of this source code package.
 */
 
 #include "voxel_map.h"
-
+using namespace Eigen;
 void calcBodyCov(Eigen::Vector3d &pb, const float range_inc, const float degree_inc, Eigen::Matrix3d &cov)
 {
   if (pb[2] == 0) pb[2] = 0.0001;
@@ -33,23 +33,56 @@ void calcBodyCov(Eigen::Vector3d &pb, const float range_inc, const float degree_
   cov = direction * range_var * direction.transpose() + A * direction_var * A.transpose();
 }
 
-void loadVoxelConfig(ros::NodeHandle &nh, VoxelMapConfig &voxel_config)
+void loadVoxelConfig(rclcpp::Node::SharedPtr &node, VoxelMapConfig &voxel_config)
 {
-  nh.param<bool>("publish/pub_plane_en", voxel_config.is_pub_plane_map_, false);
-  
-  nh.param<int>("lio/max_layer", voxel_config.max_layer_, 1);
-  nh.param<double>("lio/voxel_size", voxel_config.max_voxel_size_, 0.5);
-  nh.param<double>("lio/min_eigen_value", voxel_config.planner_threshold_, 0.01);
-  nh.param<double>("lio/sigma_num", voxel_config.sigma_num_, 3);
-  nh.param<double>("lio/beam_err", voxel_config.beam_err_, 0.02);
-  nh.param<double>("lio/dept_err", voxel_config.dept_err_, 0.05);
-  nh.param<vector<int>>("lio/layer_init_num", voxel_config.layer_init_num_, vector<int>{5,5,5,5,5});
-  nh.param<int>("lio/max_points_num", voxel_config.max_points_num_, 50);
-  nh.param<int>("lio/max_iterations", voxel_config.max_iterations_, 5);
+  // declare parameter
+  node->declare_parameter<bool>("publish.pub_plane_en", false);
+  node->declare_parameter<int>("lio.max_layer", 1);
+  node->declare_parameter<double>("lio.voxel_size", 0.5);
+  node->declare_parameter<double>("lio.min_eigen_value", 0.01);
+  node->declare_parameter<double>("lio.sigma_num", 3);
+  node->declare_parameter<double>("lio.beam_err", 0.02);
+  node->declare_parameter<double>("lio.dept_err", 0.05);
+  node->declare_parameter<int>("lio.min_effective_features", 50);
+  node->declare_parameter<double>("lio.max_average_residual", 0.08);
+  node->declare_parameter<int>("lio.occlusion_guard_min_bad_frames", 2);
+  node->declare_parameter<int>("lio.occlusion_guard_freeze_frames", 8);
 
-  nh.param<bool>("local_map/map_sliding_en", voxel_config.map_sliding_en, false);
-  nh.param<int>("local_map/half_map_size", voxel_config.half_map_size, 100);
-  nh.param<double>("local_map/sliding_thresh", voxel_config.sliding_thresh, 8);
+  // Declaration of parameter of type std::vector<int> won't build, https://github.com/ros2/rclcpp/issues/1585  
+  node->declare_parameter<vector<int64_t>>("lio.layer_init_num", std::vector<int64_t>{5,5,5,5,5}); 
+  node->declare_parameter<int>("lio.max_points_num", 50);
+  node->declare_parameter<int>("lio.max_iterations", 5);
+  node->declare_parameter<int>("lio.min_iterations", 5);
+  node->declare_parameter<bool>("local_map.map_sliding_en", false);
+  node->declare_parameter<int>("local_map.half_map_size", 100);
+  node->declare_parameter<double>("local_map.sliding_thresh", 8.0);
+  node->declare_parameter<bool>("local_map.log_map_sliding", false);
+
+  // get parameter
+  node->get_parameter("publish.pub_plane_en", voxel_config.is_pub_plane_map_);
+  node->get_parameter("lio.max_layer", voxel_config.max_layer_);
+  node->get_parameter("lio.voxel_size", voxel_config.max_voxel_size_);
+  node->get_parameter("lio.min_eigen_value", voxel_config.planner_threshold_);
+  node->get_parameter("lio.sigma_num", voxel_config.sigma_num_);
+  node->get_parameter("lio.beam_err", voxel_config.beam_err_);
+  node->get_parameter("lio.dept_err", voxel_config.dept_err_);
+  node->get_parameter("lio.min_effective_features", voxel_config.min_effective_features_);
+  node->get_parameter("lio.max_average_residual", voxel_config.max_average_residual_);
+  node->get_parameter("lio.occlusion_guard_min_bad_frames", voxel_config.occlusion_guard_min_bad_frames_);
+  node->get_parameter("lio.occlusion_guard_freeze_frames", voxel_config.occlusion_guard_freeze_frames_);
+  node->get_parameter("runtime.logging.feature_stats", voxel_config.log_feature_stats_);
+  node->get_parameter("runtime.logging.feature_stats_interval", voxel_config.feature_stats_log_interval_);
+  node->get_parameter("lio.layer_init_num", voxel_config.layer_init_num_);
+  node->get_parameter("lio.max_points_num", voxel_config.max_points_num_);
+  int max_iterations = 5;
+  int legacy_min_iterations = 5;
+  node->get_parameter("lio.max_iterations", max_iterations);
+  node->get_parameter("lio.min_iterations", legacy_min_iterations);
+  voxel_config.max_iterations_ = max_iterations == 5 ? legacy_min_iterations : max_iterations;
+  node->get_parameter("local_map.map_sliding_en", voxel_config.map_sliding_en);
+  node->get_parameter("local_map.half_map_size", voxel_config.half_map_size);
+  node->get_parameter("local_map.sliding_thresh", voxel_config.sliding_thresh);
+  node->get_parameter("local_map.log_map_sliding", voxel_config.log_map_sliding_);
 }
 
 void VoxelOctoTree::init_plane(const std::vector<pointWithVar> &points, VoxelPlane *plane)
@@ -337,10 +370,30 @@ VoxelOctoTree *VoxelOctoTree::Insert(const pointWithVar &pv)
 
 void VoxelMapManager::StateEstimation(StatesGroup &state_propagat)
 {
+  scan_count++;
+  last_measurement_reliable_ = true;
+  last_measurement_frozen_ = false;
+  const int stats_log_interval = config_setting_.feature_stats_log_interval_ > 0 ? config_setting_.feature_stats_log_interval_ : 1;
+  const bool log_feature_stats_this_scan = config_setting_.log_feature_stats_ && (scan_count % stats_log_interval == 0);
+  const StatesGroup state_before_scan = state_;
+
+  if (freeze_remaining_frames_ > 0)
+  {
+    last_measurement_reliable_ = false;
+    last_measurement_frozen_ = true;
+    state_ = state_before_scan;
+    ptpl_list_.clear();
+    --freeze_remaining_frames_;
+    return;
+  }
+
+  const std::size_t current_feats_down_size = feats_down_body_ ? feats_down_body_->size() : 0;
+  feats_down_size_ = static_cast<int>(current_feats_down_size);
+
   cross_mat_list_.clear();
-  cross_mat_list_.reserve(feats_down_size_);
+  cross_mat_list_.reserve(current_feats_down_size);
   body_cov_list_.clear();
-  body_cov_list_.reserve(feats_down_size_);
+  body_cov_list_.reserve(current_feats_down_size);
 
   // build_residual_time = 0.0;
   // ekf_time = 0.0;
@@ -360,15 +413,15 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat)
   }
 
   vector<pointWithVar>().swap(pv_list_);
-  pv_list_.resize(feats_down_size_);
+  pv_list_.resize(current_feats_down_size);
 
   int rematch_num = 0;
   MD(DIM_STATE, DIM_STATE) G, H_T_H, I_STATE;
   G.setZero();
   H_T_H.setZero();
   I_STATE.setIdentity();
-
   bool flg_EKF_inited, flg_EKF_converged, EKF_stop_flg = 0;
+  double last_total_residual = 0.0;
   for (int iterCount = 0; iterCount < config_setting_.max_iterations_; iterCount++)
   {
     double total_residual = 0.0;
@@ -400,9 +453,42 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat)
     {
       total_residual += fabs(ptpl_list_[i].dis_to_plane_);
     }
+    last_total_residual = total_residual;
     effct_feat_num_ = ptpl_list_.size();
-    cout << "[ LIO ] Raw feature num: " << feats_undistort_->size() << ", downsampled feature num:" << feats_down_size_ 
-         << " effective feature num: " << effct_feat_num_ << " average residual: " << total_residual / effct_feat_num_ << endl;
+    last_effective_feature_num_ = effct_feat_num_;
+    const double average_residual = effct_feat_num_ > 0 ? last_total_residual / effct_feat_num_ : 0.0;
+    last_average_residual_ = average_residual;
+
+    const bool too_few_features = config_setting_.min_effective_features_ > 0 && effct_feat_num_ < config_setting_.min_effective_features_;
+    const bool residual_too_high =
+        config_setting_.max_average_residual_ > 0.0 && average_residual > config_setting_.max_average_residual_;
+    if (too_few_features || residual_too_high)
+    {
+      last_measurement_reliable_ = false;
+      state_ = state_before_scan;
+      consecutive_bad_measurements_++;
+      const bool trigger_occlusion_guard =
+          config_setting_.occlusion_guard_min_bad_frames_ > 0 &&
+          config_setting_.occlusion_guard_freeze_frames_ > 0 &&
+          consecutive_bad_measurements_ >= config_setting_.occlusion_guard_min_bad_frames_;
+      if (trigger_occlusion_guard)
+      {
+        freeze_remaining_frames_ = config_setting_.occlusion_guard_freeze_frames_;
+        std::cout << "[ LIO ] Occlusion guard triggered: consecutive bad frames=" << consecutive_bad_measurements_
+                  << ", freeze_frames=" << freeze_remaining_frames_
+                  << ", effective feature num=" << effct_feat_num_
+                  << ", average residual=" << average_residual << std::endl;
+      }
+      if (log_feature_stats_this_scan)
+      {
+        std::cout << "[ LIO ] Skip EKF update: effective feature num=" << effct_feat_num_
+                  << ", average residual=" << average_residual
+                  << ", min_effective_features=" << config_setting_.min_effective_features_
+                  << ", max_average_residual=" << config_setting_.max_average_residual_
+                  << ", consecutive_bad_frames=" << consecutive_bad_measurements_ << std::endl;
+      }
+      break;
+    }
 
     /*** Computation of Measuremnt Jacobian matrix H and measurents covarience
      * ***/
@@ -499,6 +585,17 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat)
     if (EKF_stop_flg) break;
   }
 
+  if (log_feature_stats_this_scan)
+  {
+    cout << "[ LIO ] Raw feature num: " << feats_undistort_->size() << ", downsampled feature num:" << feats_down_size_
+         << " effective feature num: " << last_effective_feature_num_ << " average residual: " << last_average_residual_ << endl;
+  }
+
+  if (last_measurement_reliable_)
+  {
+    consecutive_bad_measurements_ = 0;
+  }
+
   // double t2 = omp_get_wtime();
   // scan_count++;
   // ekf_time = t2 - t0 - build_residual_time;
@@ -535,7 +632,7 @@ void VoxelMapManager::BuildVoxelMap()
   float planer_threshold = config_setting_.planner_threshold_;
   int max_layer = config_setting_.max_layer_;
   int max_points_num = config_setting_.max_points_num_;
-  std::vector<int> layer_init_num = config_setting_.layer_init_num_;
+  std::vector<int> layer_init_num = convertToIntVectorSafe(config_setting_.layer_init_num_);
 
   std::vector<pointWithVar> input_points;
 
@@ -612,7 +709,7 @@ void VoxelMapManager::UpdateVoxelMap(const std::vector<pointWithVar> &input_poin
   float planer_threshold = config_setting_.planner_threshold_;
   int max_layer = config_setting_.max_layer_;
   int max_points_num = config_setting_.max_points_num_;
-  std::vector<int> layer_init_num = config_setting_.layer_init_num_;
+  std::vector<int> layer_init_num = convertToIntVectorSafe(config_setting_.layer_init_num_);
   uint plsize = input_points.size();
   for (uint i = 0; i < plsize; i++)
   {
@@ -789,9 +886,9 @@ void VoxelMapManager::pubVoxelMap()
 {
   double max_trace = 0.25;
   double pow_num = 0.2;
-  ros::Rate loop(500);
+  rclcpp::Rate loop(500);
   float use_alpha = 0.8;
-  visualization_msgs::MarkerArray voxel_plane;
+  visualization_msgs::msg::MarkerArray voxel_plane;
   voxel_plane.markers.reserve(1000000);
   std::vector<VoxelPlane> pub_plane_list;
   for (auto iter = voxel_map_.begin(); iter != voxel_map_.end(); iter++)
@@ -813,7 +910,7 @@ void VoxelMapManager::pubVoxelMap()
     else { alpha = 0; }
     pubSinglePlane(voxel_plane, "plane", pub_plane_list[i], alpha, plane_rgb);
   }
-  voxel_map_pub_.publish(voxel_plane);
+  voxel_map_pub_->publish(voxel_plane);
   loop.sleep();
 }
 
@@ -834,20 +931,20 @@ void VoxelMapManager::GetUpdatePlane(const VoxelOctoTree *current_octo, const in
   return;
 }
 
-void VoxelMapManager::pubSinglePlane(visualization_msgs::MarkerArray &plane_pub, const std::string plane_ns, const VoxelPlane &single_plane,
+void VoxelMapManager::pubSinglePlane(visualization_msgs::msg::MarkerArray &plane_pub, const std::string plane_ns, const VoxelPlane &single_plane,
                                      const float alpha, const Eigen::Vector3d rgb)
 {
-  visualization_msgs::Marker plane;
+  visualization_msgs::msg::Marker plane;
   plane.header.frame_id = "camera_init";
-  plane.header.stamp = ros::Time();
+  plane.header.stamp = rclcpp::Time();
   plane.ns = plane_ns;
   plane.id = single_plane.id_;
-  plane.type = visualization_msgs::Marker::CYLINDER;
-  plane.action = visualization_msgs::Marker::ADD;
+  plane.type = visualization_msgs::msg::Marker::CYLINDER;
+  plane.action = visualization_msgs::msg::Marker::ADD;
   plane.pose.position.x = single_plane.center_[0];
   plane.pose.position.y = single_plane.center_[1];
   plane.pose.position.z = single_plane.center_[2];
-  geometry_msgs::Quaternion q;
+  geometry_msgs::msg::Quaternion q;
   CalcVectQuation(single_plane.x_normal_, single_plane.y_normal_, single_plane.normal_, q);
   plane.pose.orientation = q;
   plane.scale.x = 3 * sqrt(single_plane.max_eigen_value_);
@@ -857,12 +954,12 @@ void VoxelMapManager::pubSinglePlane(visualization_msgs::MarkerArray &plane_pub,
   plane.color.r = rgb(0);
   plane.color.g = rgb(1);
   plane.color.b = rgb(2);
-  plane.lifetime = ros::Duration();
+  plane.lifetime = rclcpp::Duration::from_seconds(0.01);
   plane_pub.markers.push_back(plane);
 }
 
 void VoxelMapManager::CalcVectQuation(const Eigen::Vector3d &x_vec, const Eigen::Vector3d &y_vec, const Eigen::Vector3d &z_vec,
-                                      geometry_msgs::Quaternion &q)
+                                      geometry_msgs::msg::Quaternion &q)
 {
   Eigen::Matrix3d rot;
   rot << x_vec(0), x_vec(1), x_vec(2), y_vec(0), y_vec(1), y_vec(2), z_vec(0), z_vec(1), z_vec(2);
@@ -925,7 +1022,10 @@ void VoxelMapManager::mapSliding()
 {
   if((position_last_ - last_slide_position).norm() < config_setting_.sliding_thresh)
   {
-    std::cout<<RED<<"[DEBUG]: Last sliding length "<<(position_last_ - last_slide_position).norm()<<RESET<<"\n";
+    if (config_setting_.log_map_sliding_)
+    {
+      std::cout<<RED<<"[DEBUG]: Last sliding length "<<(position_last_ - last_slide_position).norm()<<RESET<<"\n";
+    }
     return;
   }
 
@@ -943,7 +1043,10 @@ void VoxelMapManager::mapSliding()
                     (int64_t)loc_xyz[1] + config_setting_.half_map_size, (int64_t)loc_xyz[1] - config_setting_.half_map_size,
                     (int64_t)loc_xyz[2] + config_setting_.half_map_size, (int64_t)loc_xyz[2] - config_setting_.half_map_size);
   double t_sliding_end = omp_get_wtime();
-  std::cout<<RED<<"[DEBUG]: Map sliding using "<<t_sliding_end - t_sliding_start<<" secs"<<RESET<<"\n";
+  if (config_setting_.log_map_sliding_)
+  {
+    std::cout<<RED<<"[DEBUG]: Map sliding using "<<t_sliding_end - t_sliding_start<<" secs"<<RESET<<"\n";
+  }
   return;
 }
 
@@ -966,6 +1069,9 @@ void VoxelMapManager::clearMemOutOfMap(const int& x_max,const int& x_min,const i
       ++it;
     }
   }
-  std::cout<<RED<<"[DEBUG]: Delete "<<delete_voxel_cout<<" root voxels"<<RESET<<"\n";
+  if (config_setting_.log_map_sliding_)
+  {
+    std::cout<<RED<<"[DEBUG]: Delete "<<delete_voxel_cout<<" root voxels"<<RESET<<"\n";
+  }
   // std::cout<<RED<<"[DEBUG]: Delete "<<delete_voxel_cout<<" voxels using "<<delete_time<<" s"<<RESET<<"\n";
 }
